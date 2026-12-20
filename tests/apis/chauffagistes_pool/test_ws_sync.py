@@ -98,7 +98,8 @@ async def until(predicate, timeout=5.0):
 
 
 async def listening(uri, on_message, cursor, sync_handle, **kwargs):
-    wrapper = WebsocketWrapper(uri, on_message, cursor, sync=sync_handle, retry_delay=0.01, reconnect_delay=0.05, **kwargs)
+    kwargs = {"retry_delay": 0.01, "reconnect_delay": 0.05, **kwargs}
+    wrapper = WebsocketWrapper(uri, on_message, cursor, sync=sync_handle, **kwargs)
     return wrapper, asyncio.create_task(wrapper.continuous_listener())
 
 
@@ -173,11 +174,13 @@ async def test_a_heartbeat_reaching_the_head_counts_as_up_to_date(serve):
 async def test_a_dropped_connection_clears_the_up_to_date_signal(serve):
     sync, peer = sync_with_peer()
     sync.register("lead").processed(T0 + timedelta(seconds=900))
-    uri = await serve(Script([{"type": "heartbeat"}], close_after=True))
+    drop = asyncio.Event()
+    uri = await serve(Script([{"type": "heartbeat"}, drop], close_after=True))
     wrapper, task = await listening(uri, Rec(), FakeCursor(), peer, reconnect_delay=30.0)
     try:
         await until(lambda: not sync.lagging(T0 + timedelta(seconds=900)))
-        await until(lambda: sync.lagging(T0 + timedelta(seconds=900)))  # coupé par le serveur
+        drop.set()  # le serveur coupe la connexion
+        await until(lambda: sync.lagging(T0 + timedelta(seconds=900)))
     finally:
         await shutdown(wrapper, task)
 

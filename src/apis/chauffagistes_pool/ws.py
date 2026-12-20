@@ -85,9 +85,13 @@ class WebsocketWrapper:
         self._pending: Cursor | None = None  # dernier curseur traité mais pas encore écrit en base
         self._pending_count = 0
         self._last_flush = time.monotonic()
+        self._head: Cursor | None = None  # tête du pool annoncée par `hello`: fin du rejeu à atteindre
+        self._more_queued = False  # d'autres messages attendent derrière celui en cours de traitement
 
     async def stop(self):
         self._running = False
+        if self.sync is not None:
+            self.sync.stop()  # ne retient plus l'autre flux, et libère une share en attente à la porte
         if self._ws is not None:
             await self._ws.close()
 
@@ -123,7 +127,10 @@ class WebsocketWrapper:
 
     async def _handle_hello(self, data: dict):
         self._failures = 0
+        if self.sync is not None:
+            self.sync.touch()
         start, head = parse_cursor(data.get("cursor")), parse_cursor(data.get("head"))
+        self._head = head
         if self.cursor is not None and start is not None:
             if self._reset_on_hello:
                 await self.cursor.reset(start)
@@ -215,7 +222,16 @@ class WebsocketWrapper:
             f"at {share.created_at.strftime('%H:%M:%S')} "
             f"at block {share.block_height}"
         )
+        if self.sync is not None:
+            # Contre-pression: pas de traitement tant que les autres flux de la bataille n'ont pas atteint cet instant.
+            # La share n'est ni jetée ni comptée dans le curseur (qui n'avance qu'après traitement).
+            if self.sync.would_block(share.created_at):
+                await self._flush_cursor()  # ce qui est déjà traité est acquis, ne pas le laisser en attente
+            if not await self.sync.admit(share.created_at):
+                return  # flux arrêté pendant l'attente
         delivered = await self._deliver(share)
+        if self.sync is not None:
+            self.sync.processed(share.created_at)  # y compris abandonnée: le flux a bien atteint cet instant
         if not delivered:
             log.error(f"Share {share.share_id} abandonné après {self.process_attempts} essais")
         self._observe_lag(share)
@@ -226,6 +242,26 @@ class WebsocketWrapper:
             self._pending, self._pending_count = None, 0
             await self._advance(cursor, gap=True)
         self._last = cursor
+
+    def _handle_liveness(self, kind: str, data: dict):
+        """`heartbeat` / `watermark`: preuve de vie du flux, et, s'il n'y a plus rien à rejouer ni en file, preuve
+        qu'il est à jour (rien à livrer: un contender silencieux ne doit pas retenir l'autre flux).
+
+        Les messages sont lus dans l'ordre: tout share envoyé avant celui-ci est déjà traité si la file est vide.
+        Un heartbeat qui porte un `cursor` en deçà de la tête annoncée par `hello` est un message de rejeu en cours."""
+        if self.sync is None:
+            return
+        cursor = parse_cursor(data.get("cursor"))
+        replaying = cursor is not None and self._head is not None and cursor < self._head
+        if self._more_queued or replaying:
+            self.sync.touch()
+            return
+        raw = data.get("time") if kind == "heartbeat" else data.get("watermark")
+        try:
+            at = datetime.fromisoformat(str(raw)) if raw else None
+        except ValueError:
+            at = None
+        self.sync.mark_idle(at)
 
     async def handle_message(self, message: websockets.Data):
         try:
@@ -240,7 +276,7 @@ class WebsocketWrapper:
         elif kind == "share":
             await self._handle_share(data)
         elif kind in ("heartbeat", "watermark"):
-            return
+            self._handle_liveness(kind, data)
         else:
             log.warning(f"Unknown message type {data}")
 
@@ -255,6 +291,7 @@ class WebsocketWrapper:
                     if receiving_done.is_set() and queue.empty():
                         return
                     continue
+                self._more_queued = not queue.empty()
                 try:
                     await self.handle_message(message)
                 except Exception:
@@ -281,6 +318,8 @@ class WebsocketWrapper:
             ) as ws:
                 self._ws = ws
                 self.status = Status.CONNECTED
+                if self.sync is not None:
+                    self.sync.set_connected(True)
                 log.info(f"Connected to {with_cursor(self.uri, start)}")
                 closing: asyncio.Task | None = None
                 async for message in ws:
@@ -295,6 +334,8 @@ class WebsocketWrapper:
                 if closing is not None:
                     await closing
         finally:
+            if self.sync is not None:
+                self.sync.set_connected(False)
             receiving_done.set()
             await asyncio.gather(worker, return_exceptions=True)
             self._ws = None
