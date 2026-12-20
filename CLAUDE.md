@@ -56,7 +56,13 @@ prisma db push    # apply schema to database
 ### Database (Prisma + PostgreSQL)
 - `battles`: Active/finished battles with contender info and PV settings
 - `rounds`: Per-block-height round data with best difficulties and winner
-- `share_cursors`: Resume cursor `(epoch, seq)` of each pool WebSocket stream; read on every (re)connection, written after each processed share, never kept locally
+- `share_cursors`: Resume cursor `(epoch, seq)` of each pool WebSocket stream. The database is the only source of truth: it is read on every (re)connection and no resume state survives locally across connections. It is written right after each processed share while the stream is live (empty queue). While catching up a backlog, writes are grouped (every 100 shares or 1 s, `WebsocketWrapper._should_flush`) and the pending cursor is always flushed before the connection closes or reconnects. A crash therefore replays at most one group of shares, which is safe because processing is idempotent (rounds, best diffs); only the live `SHARE` event may be sent twice
+
+### In-memory caches and scaling
+
+`Referee` keeps a per-battle cache (`_BattleCache`: known rounds, lower bounds of best diffs, a state version) to skip SQL queries that cannot change anything. The service runs as **a single replica**: each process opens the streams of every unfinished battle, so a second replica would process every share twice, with or without this cache. If the base is nevertheless modified by another process, the cache stays correct because everything it remembers only grows in the database; at worst `finalize_rounds` is delayed by `FINALIZE_REFRESH_S` (5 s). The cache of a battle is dropped when the battle ends or when its unfinished rounds are deleted.
+
+`WebsocketWrapper` logs `stream_lag battle=<id> stream=<stream_key> age_s=<n>` every 30 s per stream: the age of the share just processed, whatever the processing mode. The Loki alert `RefereeStreamLagging` (deploy repo, `stacks/core/loki.rules.yaml`) reads this exact format, so keep it stable.
 
 ### Dependency Injection Pattern
 Dependencies (`prisma`, `log`, `event_dispatcher`) are injected into `Referee` class attributes at startup in `main.py` rather than passed via constructor.

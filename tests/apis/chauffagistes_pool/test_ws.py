@@ -208,3 +208,63 @@ async def test_full_queue_reconnects_from_the_cursor_and_eventually_processes_ev
     await run(pool, rec, cursor, lambda: cursor.stored == (1, 20), queue_size=3)
     assert rec.seqs == seqs  # ni trou, ni doublon, dans l'ordre
     assert len(pool.requests) > 1
+
+
+class CountingCursor(FakeCursor):
+    def __init__(self, stored=None):
+        super().__init__(stored)
+        self.advances = 0
+
+    async def advance(self, cursor, gap=False):
+        self.advances += 1
+        await super().advance(cursor, gap)
+
+
+@pytest.mark.asyncio
+async def test_cursor_writes_are_grouped_while_a_backlog_is_being_processed(start_pool):
+    seqs = list(range(1, 201))
+    pool = await start_pool([{"head": "1:200", "send": seqs}])
+    cursor, rec = CountingCursor(stored=(1, 0)), Recorder(delay=0.002)
+    await run(pool, rec, cursor, lambda: cursor.stored == (1, 200), cursor_flush_every=50, cursor_flush_interval=60)
+    assert rec.seqs == seqs
+    assert cursor.advances < 20  # sans regroupement: 200 écritures
+
+
+def test_cursor_is_flushed_at_once_when_nothing_is_waiting_in_the_queue():
+    wrapper = WebsocketWrapper("ws://unused", None, FakeCursor(), cursor_flush_every=1000, cursor_flush_interval=60)
+    queue: asyncio.Queue = asyncio.Queue()
+    assert not wrapper._should_flush(queue)  # rien à écrire
+    wrapper._pending, wrapper._pending_count = (1, 5), 1
+    assert wrapper._should_flush(queue)  # pas de retard à rattraper: écriture immédiate
+    queue.put_nowait("backlog")
+    assert not wrapper._should_flush(queue)  # retard: on regroupe
+    wrapper._pending_count = 1000
+    assert wrapper._should_flush(queue)  # lot plein
+
+
+@pytest.mark.asyncio
+async def test_pending_cursor_is_flushed_when_the_connection_ends(start_pool):
+    pool = await start_pool([{"head": "1:30", "send": list(range(1, 31)), "close": 1000}, {"head": "1:30", "send": []}])
+    cursor, rec = CountingCursor(stored=(1, 0)), Recorder(delay=0.002)
+    await run(pool, rec, cursor, lambda: len(pool.requests) >= 2, cursor_flush_every=1000, cursor_flush_interval=60)
+    assert cursor.stored == (1, 30)
+    assert pool.froms[1] == "1:30"  # la reconnexion repart du dernier share traité, pas d'un curseur en retard
+
+
+def test_stream_lag_line_reports_the_age_of_the_processed_share_and_is_throttled(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    lines = []
+    monkeypatch.setattr("src.apis.chauffagistes_pool.ws.log.info", lines.append)
+    cursor = FakeCursor()
+    cursor.battle_id = 36
+    cursor.stream_key = "address=bc1qexample"
+    wrapper = WebsocketWrapper("ws://unused", None, cursor, lag_log_interval=30)
+    share = make_share("bc1", 800000, worker="rig")
+    share.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
+
+    wrapper._observe_lag(share)
+    wrapper._observe_lag(share)  # dans l'intervalle: pas de seconde ligne
+    assert len(lines) == 1
+    assert lines[0].startswith("stream_lag battle=36 stream=address=bc1qexample age_s=")
+    assert 7190 <= int(lines[0].rsplit("=", 1)[1]) <= 7260
