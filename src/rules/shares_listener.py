@@ -3,10 +3,10 @@ from src.database.share_cursors import StreamCursor
 from src.apis.chauffagistes_pool.ws import WebsocketWrapper
 from init import app, referee, hashrate_fetch
 from asyncio import Task, create_task, sleep, gather
-from functools import partial
 from chauff_cmn.logging import logger as log
 from src.settings import settings
-from src.utils.shares import build_shares_url, contender_streams, stream_key
+from src.rules.battle_streams import build_battle_streams
+from src.utils.shares import build_shares_url, contender_streams
 
 prisma: Prisma = app["prisma"]
 
@@ -63,19 +63,19 @@ async def shares_listener():
                         addresses = dict.fromkeys(stream.address for stream in streams)
                         for address in addresses:
                             hashrate_fetch.acquire(address, battle)
-                        connections: list[tuple[WebsocketWrapper, Task]] = []
-                        for stream in streams:
-                            ws = WebsocketWrapper(
-                                build_shares_url(
-                                    api_url=settings.api_url,
-                                    address=stream.address,
-                                    worker=stream.worker,
-                                ),
-                                partial(referee.on_share, battle),
-                                StreamCursor(prisma, battle.id, stream_key(stream.address, stream.worker)),
-                            )
-                            task = create_task(ws.continuous_listener())
-                            connections.append((ws, task))
+                        wrappers = build_battle_streams(
+                            battle,
+                            referee,
+                            make_url=lambda stream: build_shares_url(
+                                api_url=settings.api_url,
+                                address=stream.address,
+                                worker=stream.worker,
+                            ),
+                            make_cursor=lambda key: StreamCursor(prisma, battle.id, key),
+                        )
+                        connections: list[tuple[WebsocketWrapper, Task]] = [
+                            (ws, create_task(ws.continuous_listener())) for ws in wrappers
+                        ]
                         active[battle.id] = (set(addresses), connections)
 
             except Exception:
