@@ -1,3 +1,4 @@
+import asyncio
 import time
 from dataclasses import dataclass, field
 
@@ -37,6 +38,7 @@ class Referee:
 
     def __init__(self) -> None:
         self._caches: dict[int, _BattleCache] = {}
+        self._end_locks: dict[int, asyncio.Lock] = {}
         self.syncs: dict[int, BattleStreamSync] = {}  # un par bataille dont les flux tournent
 
     def open_sync(self, battle_id: int) -> BattleStreamSync:
@@ -49,7 +51,14 @@ class Referee:
             )
         return self.syncs[battle_id]
 
+    def _release_sync(self, battle_id: int) -> None:
+        """Bataille terminée: plus aucun flux n'a de raison d'en attendre un autre."""
+        sync = self.syncs.get(battle_id)
+        if sync is not None:
+            sync.close()
+
     def drop_sync(self, battle_id: int) -> None:
+        self._end_locks.pop(battle_id, None)
         sync = self.syncs.pop(battle_id, None)
         if sync is not None:
             sync.close()
@@ -279,36 +288,51 @@ class Referee:
             log.debug(
                 f"[BATTLE {battle.id}] Share ignoré : round non créé (max rounds atteint)"
             )
-            last_round = await self.get_current_round(battle.id)
-            if last_round:
-                closed = await self._force_finalize_last_round(battle.id, last_round.block_height)
-                for r in closed:
-                    pv1, pv2 = await self.compute_pv(battle)
-                    await self.event_dispatcher.hit_result(
-                        battle=battle,
-                        winner=r["winner"],
-                        block_height=r["block_height"],
-                        contender_1_best_diff=r["contender_1_best_diff"],
-                        contender_2_best_diff=r["contender_2_best_diff"],
-                        contender_1_pv=pv1,
-                        contender_2_pv=pv2,
-                    )
-                # Le dernier round peut rester sans décision (un contender n'a
-                # jamais soumis de share dessus) : il ne peut pas être tranché
-                # équitablement, donc il ne compte pas comme round joué. Sans
-                # ce nettoyage, la bataille resterait bloquée indéfiniment
-                # (max de rounds atteint, mais jamais close).
-                await self.prisma.execute_raw(
-                    "DELETE FROM rounds WHERE battle_id = $1 AND finalized_at IS NULL",
-                    battle.id,
+            # Filet de sécurité: tant qu'un autre flux de la bataille est en retard, ses shares peuvent encore
+            # finaliser ou jouer les rounds non finalisés. Ne rien supprimer ni clore: attendre, puis retraiter.
+            sync = self.syncs.get(battle.id)
+            if sync is not None and sync.lagging(payload.created_at):
+                log.warning(
+                    f"[BATTLE {battle.id}] Max rounds atteint au block {block_height} mais un autre flux est en "
+                    f"retard: share mise en attente, aucun round supprimé"
                 )
-                self._forget(battle.id)  # des rounds viennent d'être supprimés: ne plus se fier au cache
-                # Un KO peut survenir sur ce dernier round. Sinon la bataille se
-                # termine quand même : le max de rounds est atteint et aucun round
-                # supérieur ne sera créé, donc le vainqueur est décidé aux PV.
-                if not await self._check_ko(battle):
-                    await self._finish_by_max_rounds(battle)
-                await self.event_dispatcher.client_websockets.close(battle.id)
+                await sync.wait_peers(payload.created_at)
+                return await self.on_share(battle, payload)
+            # Un seul traitement de fin de bataille à la fois: deux flux (synchronisés, donc simultanés) qui
+            # franchissent ensemble le max de rounds ne doivent pas clore la bataille deux fois.
+            async with self._end_locks.setdefault(battle.id, asyncio.Lock()):
+                if battle.is_finished:
+                    return
+                last_round = await self.get_current_round(battle.id)
+                if last_round:
+                    closed = await self._force_finalize_last_round(battle.id, last_round.block_height)
+                    for r in closed:
+                        pv1, pv2 = await self.compute_pv(battle)
+                        await self.event_dispatcher.hit_result(
+                            battle=battle,
+                            winner=r["winner"],
+                            block_height=r["block_height"],
+                            contender_1_best_diff=r["contender_1_best_diff"],
+                            contender_2_best_diff=r["contender_2_best_diff"],
+                            contender_1_pv=pv1,
+                            contender_2_pv=pv2,
+                        )
+                    # Le dernier round peut rester sans décision (un contender n'a
+                    # jamais soumis de share dessus) : il ne peut pas être tranché
+                    # équitablement, donc il ne compte pas comme round joué. Sans
+                    # ce nettoyage, la bataille resterait bloquée indéfiniment
+                    # (max de rounds atteint, mais jamais close).
+                    await self.prisma.execute_raw(
+                        "DELETE FROM rounds WHERE battle_id = $1 AND finalized_at IS NULL",
+                        battle.id,
+                    )
+                    self._forget(battle.id)  # des rounds viennent d'être supprimés: ne plus se fier au cache
+                    # Un KO peut survenir sur ce dernier round. Sinon la bataille se
+                    # termine quand même : le max de rounds est atteint et aucun round
+                    # supérieur ne sera créé, donc le vainqueur est décidé aux PV.
+                    if not await self._check_ko(battle):
+                        await self._finish_by_max_rounds(battle)
+                    await self.event_dispatcher.client_websockets.close(battle.id)
             return
 
         log.debug(
@@ -363,6 +387,7 @@ class Referee:
             )
             battle.is_finished = True
             self._forget(battle.id)
+            self._release_sync(battle.id)
             # Nettoyer les rounds créés par une race condition entre les 2 tasks WS
             await self.prisma.execute_raw(
                 "DELETE FROM rounds WHERE battle_id = $1 AND finalized_at IS NULL",
@@ -390,6 +415,7 @@ class Referee:
         )
         battle.is_finished = True
         self._forget(battle.id)
+        self._release_sync(battle.id)
         await self.event_dispatcher.battle_end(
             battle=battle,
             winner=winner,
