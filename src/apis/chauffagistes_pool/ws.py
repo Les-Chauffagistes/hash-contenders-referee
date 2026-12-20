@@ -161,7 +161,7 @@ class WebsocketWrapper:
     def _observe_lag(self, share: PoolWebsocketShareElement):
         """Âge du share qu'on vient de traiter (heure du share contre heure réelle). C'est le retard réel du flux,
         quelle que soit la façon dont il est traité (un à un, par lots, rattrapage...): base de l'alerte de retard.
-        Une ligne par `lag_log_interval` pour ne pas inonder les logs. Format figé: lu par la règle Loki
+        Une ligne par `lag_log_interval` pour ne pas inonder les logs. Format figé (`stream` identifie le flux: deux flux d'une bataille ne doivent pas se masquer): lu par la règle Loki
         `RefereeStreamLagging` (deploy/stacks/core/loki.rules.yaml)."""
         now = time.monotonic()
         if now - self._last_lag_log < self.lag_log_interval:
@@ -170,7 +170,8 @@ class WebsocketWrapper:
         created_at = share.created_at if share.created_at.tzinfo else share.created_at.replace(tzinfo=timezone.utc)
         age = max(0, int((datetime.now(timezone.utc) - created_at).total_seconds()))
         battle_id = getattr(self.cursor, "battle_id", None)
-        log.info(f"stream_lag battle={battle_id} age_s={age}")
+        stream = getattr(self.cursor, "stream_key", None)  # sans espace: un flux par filtre, lag mesuré séparément
+        log.info(f"stream_lag battle={battle_id} stream={stream} age_s={age}")
 
     async def _flush_cursor(self):
         """Écrit en base le dernier curseur traité. Un seul write pour tout un lot de shares: la reprise après

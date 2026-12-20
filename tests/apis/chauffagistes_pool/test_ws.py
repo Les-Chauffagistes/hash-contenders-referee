@@ -258,6 +258,7 @@ def test_stream_lag_line_reports_the_age_of_the_processed_share_and_is_throttled
     monkeypatch.setattr("src.apis.chauffagistes_pool.ws.log.info", lines.append)
     cursor = FakeCursor()
     cursor.battle_id = 36
+    cursor.stream_key = "address=bc1qexample"
     wrapper = WebsocketWrapper("ws://unused", None, cursor, lag_log_interval=30)
     share = make_share("bc1", 800000, worker="rig")
     share.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
@@ -265,5 +266,5 @@ def test_stream_lag_line_reports_the_age_of_the_processed_share_and_is_throttled
     wrapper._observe_lag(share)
     wrapper._observe_lag(share)  # dans l'intervalle: pas de seconde ligne
     assert len(lines) == 1
-    assert lines[0].startswith("stream_lag battle=36 age_s=")
+    assert lines[0].startswith("stream_lag battle=36 stream=address=bc1qexample age_s=")
     assert 7190 <= int(lines[0].rsplit("=", 1)[1]) <= 7260

@@ -62,7 +62,7 @@ prisma db push    # apply schema to database
 
 `Referee` keeps a per-battle cache (`_BattleCache`: known rounds, lower bounds of best diffs, a state version) to skip SQL queries that cannot change anything. The service runs as **a single replica**: each process opens the streams of every unfinished battle, so a second replica would process every share twice, with or without this cache. If the base is nevertheless modified by another process, the cache stays correct because everything it remembers only grows in the database; at worst `finalize_rounds` is delayed by `FINALIZE_REFRESH_S` (5 s). The cache of a battle is dropped when the battle ends or when its unfinished rounds are deleted.
 
-`WebsocketWrapper` logs `stream_lag battle=<id> age_s=<n>` every 30 s per stream: the age of the share just processed, whatever the processing mode. The Loki alert `RefereeStreamLagging` (deploy repo, `stacks/core/loki.rules.yaml`) reads this exact format, so keep it stable.
+`WebsocketWrapper` logs `stream_lag battle=<id> stream=<stream_key> age_s=<n>` every 30 s per stream: the age of the share just processed, whatever the processing mode. The Loki alert `RefereeStreamLagging` (deploy repo, `stacks/core/loki.rules.yaml`) reads this exact format, so keep it stable.
 
 ### Dependency Injection Pattern
 Dependencies (`prisma`, `log`, `event_dispatcher`) are injected into `Referee` class attributes at startup in `main.py` rather than passed via constructor.
