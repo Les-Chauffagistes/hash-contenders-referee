@@ -15,12 +15,17 @@ def build_battle_streams(
     **ws_kwargs,
 ) -> list[WebsocketWrapper]:
     """Un `WebsocketWrapper` par flux distinct de la bataille, tous branchés sur `referee.on_share`."""
-    return [
-        WebsocketWrapper(
-            make_url(stream),
-            partial(referee.on_share, battle),
-            make_cursor(stream_key(stream.address, stream.worker)),
-            **ws_kwargs,
+    sync = referee.open_sync(battle.id)
+    wrappers = []
+    for stream in contender_streams(battle):
+        key = stream_key(stream.address, stream.worker)
+        wrappers.append(
+            WebsocketWrapper(
+                make_url(stream),
+                partial(referee.on_share, battle),
+                make_cursor(key),
+                sync=sync.register(key),
+                **ws_kwargs,
+            )
         )
-        for stream in contender_streams(battle)
-    ]
+    return wrappers

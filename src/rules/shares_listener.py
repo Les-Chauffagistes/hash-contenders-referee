@@ -51,6 +51,7 @@ async def shares_listener():
                     log.info(f"Stopping ws for finished battle {battle_id}")
                     await _stop_battle_connections(connections)
                     await _release_hashrate_polling(battle_id, addresses)
+                    referee.drop_sync(battle_id)
 
                 # Démarrer les ws des nouvelles batailles
                 for battle in battles:

@@ -7,6 +7,7 @@ from src.event_dispatcher.WebsocketBroadcaster import WebsocketBroadcaster
 from chauff_cmn.models import PoolWebsocketShareElement
 from chauff_cmn.logging import logger as log
 from src.utils.shares import get_worker_name
+from src.rules.stream_sync import BattleStreamSync
 from src.apis.contenders import send_termination_event_to_frontend
 
 
@@ -36,6 +37,22 @@ class Referee:
 
     def __init__(self) -> None:
         self._caches: dict[int, _BattleCache] = {}
+        self.syncs: dict[int, BattleStreamSync] = {}  # un par bataille dont les flux tournent
+
+    def open_sync(self, battle_id: int) -> BattleStreamSync:
+        """Synchronisation des flux d'une bataille (créée au démarrage de ses flux)."""
+        if battle_id not in self.syncs:
+            from src.settings import settings  # import tardif: Settings exige l'environnement complet
+
+            self.syncs[battle_id] = BattleStreamSync(
+                settings.stream_sync_tolerance_s, settings.stream_sync_stall_s
+            )
+        return self.syncs[battle_id]
+
+    def drop_sync(self, battle_id: int) -> None:
+        sync = self.syncs.pop(battle_id, None)
+        if sync is not None:
+            sync.close()
 
     def _cache(self, battle_id: int) -> _BattleCache:
         return self._caches.setdefault(battle_id, _BattleCache())

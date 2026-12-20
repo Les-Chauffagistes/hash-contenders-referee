@@ -10,6 +10,7 @@ from chauff_cmn.logging import logger as log
 from typing import Any, Awaitable, Callable
 from src.database.share_cursors import Cursor, StreamCursor
 from src.settings import settings
+from src.rules.stream_sync import StreamHandle
 from src.utils.shares import get_worker_name
 from src.utils.converter import from_number_to_string
 
@@ -60,6 +61,7 @@ class WebsocketWrapper:
         cursor_flush_every: int = 100,
         cursor_flush_interval: float = 1.0,
         lag_log_interval: float = 30.0,
+        sync: StreamHandle | None = None,
     ):
         self.uri = uri
         self.on_message = on_message
@@ -72,6 +74,7 @@ class WebsocketWrapper:
         self.cursor_flush_every = cursor_flush_every
         self.cursor_flush_interval = cursor_flush_interval
         self.lag_log_interval = lag_log_interval
+        self.sync = sync
         self._last_lag_log = 0.0
         self.status: Status = Status.DISCONNECTED
         self._running = True
