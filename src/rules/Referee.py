@@ -1,3 +1,6 @@
+import time
+from dataclasses import dataclass, field
+
 from prisma import Prisma
 from prisma.models import battles
 from src.event_dispatcher.WebsocketBroadcaster import WebsocketBroadcaster
@@ -7,10 +10,38 @@ from src.utils.shares import get_worker_name
 from src.apis.contenders import send_termination_event_to_frontend
 
 
+# Un `finalize_rounds` sans changement d'état connu est quand même rejoué au plus tard après ce délai
+# (filet de sécurité si la base est modifiée hors de ce process).
+FINALIZE_REFRESH_S = 5.0
+
+
+@dataclass
+class _BattleCache:
+    """Ce que ce process sait déjà de l'état d'une bataille en base, pour éviter des requêtes sans effet.
+
+    Tout ce qui est mémorisé ici ne fait que croître en base (rounds créés, best diffs), donc une valeur
+    périmée ne peut qu'être trop basse: au pire on refait une requête, jamais on n'en saute une utile.
+    """
+
+    known_rounds: set[int] = field(default_factory=set)  # block_height dont le round existe
+    best_diff: dict[tuple[int, str], int] = field(default_factory=dict)  # (block, contender) -> borne basse
+    version: int = 0  # incrémentée à chaque changement d'état (round créé, best diff, round finalisé)
+    last_finalize: tuple[int, int, float] | None = None  # (version, block_height, monotonic) du dernier appel
+
+
 class Referee:
 
     prisma: Prisma
     event_dispatcher: WebsocketBroadcaster
+
+    def __init__(self) -> None:
+        self._caches: dict[int, _BattleCache] = {}
+
+    def _cache(self, battle_id: int) -> _BattleCache:
+        return self._caches.setdefault(battle_id, _BattleCache())
+
+    def _forget(self, battle_id: int) -> None:
+        self._caches.pop(battle_id, None)
 
     async def get_current_round(self, battle_id: int):
         """Renvoie la hauteur de block du round en cours"""
@@ -254,6 +285,7 @@ class Referee:
                     "DELETE FROM rounds WHERE battle_id = $1 AND finalized_at IS NULL",
                     battle.id,
                 )
+                self._forget(battle.id)  # des rounds viennent d'être supprimés: ne plus se fier au cache
                 # Un KO peut survenir sur ce dernier round. Sinon la bataille se
                 # termine quand même : le max de rounds est atteint et aucun round
                 # supérieur ne sera créé, donc le vainqueur est décidé aux PV.
@@ -274,7 +306,20 @@ class Referee:
 
     async def _finalize_and_broadcast(self, battle: battles, block_height: int) -> bool:
         """Finalise les rounds précédents, broadcast hit_result, vérifie le KO. Renvoie True si KO."""
+        cache = self._cache(battle.id)
+        last = cache.last_finalize
+        if (
+            last is not None
+            and last[0] == cache.version  # rien n'a changé depuis le dernier appel
+            and block_height <= last[1]  # et aucun round supplémentaire n'est candidat
+            and time.monotonic() - last[2] < FINALIZE_REFRESH_S
+        ):
+            return False
+        version = cache.version
         closed_rounds = await self.finalize_rounds(battle.id, block_height)
+        cache.last_finalize = (version, block_height, time.monotonic())
+        if closed_rounds:
+            cache.version += 1
         for r in closed_rounds:
             pv1, pv2 = await self.compute_pv(battle)
             await self.event_dispatcher.hit_result(
@@ -300,6 +345,7 @@ class Referee:
                 data={"is_finished": True},
             )
             battle.is_finished = True
+            self._forget(battle.id)
             # Nettoyer les rounds créés par une race condition entre les 2 tasks WS
             await self.prisma.execute_raw(
                 "DELETE FROM rounds WHERE battle_id = $1 AND finalized_at IS NULL",
@@ -326,6 +372,7 @@ class Referee:
             data={"is_finished": True},
         )
         battle.is_finished = True
+        self._forget(battle.id)
         await self.event_dispatcher.battle_end(
             battle=battle,
             winner=winner,
@@ -341,6 +388,10 @@ class Referee:
     async def _ensure_round_exists(self, battle: battles, block_height: int, payload: PoolWebsocketShareElement) -> bool:
         """Vérifie si le round existe, sinon le crée si le max n'est pas atteint.
         Renvoie False si le max rounds est dépassé (le share doit être ignoré)."""
+        cache = self._cache(battle.id)
+        if block_height in cache.known_rounds:
+            return True
+
         existing_round = await self.prisma.rounds.find_unique(
             where={
                 "battle_id_block_height": {
@@ -361,9 +412,11 @@ class Referee:
 
             created = await self._try_create_round(battle.id, block_height)
             if created:
+                cache.version += 1
                 round_number = await self.get_current_round_number(battle.id)
                 await self.event_dispatcher.new_round(battle, round_number, payload)
 
+        cache.known_rounds.add(block_height)
         return True
 
     def _identify_contender(self, battle: battles, payload: PoolWebsocketShareElement) -> str | None:
@@ -440,6 +493,15 @@ class Referee:
             return
 
         await self.event_dispatcher.new_share(battle, contender, payload)
-        rows = await self.prisma.execute_raw(query, battle.id, int(payload.sdiff), block_height)
+
+        cache = self._cache(battle.id)
+        key = (block_height, contender)
+        sdiff = int(payload.sdiff)
+        if sdiff <= cache.best_diff.get(key, 0):
+            return  # la base a déjà au moins cette valeur: l'UPDATE ne changerait rien
+        rows = await self.prisma.execute_raw(query, battle.id, sdiff, block_height)
+        # Mis à jour ou non, la base contient maintenant au moins `sdiff`.
+        cache.best_diff[key] = max(sdiff, cache.best_diff.get(key, 0))
         if rows:
+            cache.version += 1
             await self.event_dispatcher.new_best_share(battle, contender, payload)

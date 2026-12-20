@@ -2,6 +2,8 @@ import asyncio
 from enum import Enum
 import json
 import random
+import time
+from datetime import datetime, timezone
 import websockets
 from chauff_cmn.models import PoolWebsocketShareElement
 from chauff_cmn.logging import logger as log
@@ -55,6 +57,9 @@ class WebsocketWrapper:
         retry_delay: float = 1.0,
         reconnect_delay: float = 5.0,
         max_reconnect_delay: float = 60.0,
+        cursor_flush_every: int = 100,
+        cursor_flush_interval: float = 1.0,
+        lag_log_interval: float = 30.0,
     ):
         self.uri = uri
         self.on_message = on_message
@@ -64,12 +69,19 @@ class WebsocketWrapper:
         self.retry_delay = retry_delay
         self.reconnect_delay = reconnect_delay
         self.max_reconnect_delay = max_reconnect_delay
+        self.cursor_flush_every = cursor_flush_every
+        self.cursor_flush_interval = cursor_flush_interval
+        self.lag_log_interval = lag_log_interval
+        self._last_lag_log = 0.0
         self.status: Status = Status.DISCONNECTED
         self._running = True
         self._ws: websockets.ClientConnection | None = None
         self._last: Cursor | None = None  # dernier curseur traité sur cette connexion (garde anti-doublon)
         self._reset_on_hello = False  # l'historique demandé n'existe plus: repartir du présent
         self._failures = 0  # connexions consécutives sans `hello`, pour le backoff
+        self._pending: Cursor | None = None  # dernier curseur traité mais pas encore écrit en base
+        self._pending_count = 0
+        self._last_flush = time.monotonic()
 
     async def stop(self):
         self._running = False
@@ -146,6 +158,37 @@ class WebsocketWrapper:
                 if attempt < self.process_attempts:
                     await asyncio.sleep(self.retry_delay * attempt)
 
+    def _observe_lag(self, share: PoolWebsocketShareElement):
+        """Âge du share qu'on vient de traiter (heure du share contre heure réelle). C'est le retard réel du flux,
+        quelle que soit la façon dont il est traité (un à un, par lots, rattrapage...): base de l'alerte de retard.
+        Une ligne par `lag_log_interval` pour ne pas inonder les logs. Format figé: lu par la règle Loki
+        `RefereeStreamLagging` (deploy/stacks/core/loki.rules.yaml)."""
+        now = time.monotonic()
+        if now - self._last_lag_log < self.lag_log_interval:
+            return
+        self._last_lag_log = now
+        created_at = share.created_at if share.created_at.tzinfo else share.created_at.replace(tzinfo=timezone.utc)
+        age = max(0, int((datetime.now(timezone.utc) - created_at).total_seconds()))
+        battle_id = getattr(self.cursor, "battle_id", None)
+        log.info(f"stream_lag battle={battle_id} age_s={age}")
+
+    async def _flush_cursor(self):
+        """Écrit en base le dernier curseur traité. Un seul write pour tout un lot de shares: la reprise après
+        un crash rejoue au plus ce lot, ce que le traitement supporte (écritures idempotentes)."""
+        pending, self._pending, self._pending_count = self._pending, None, 0
+        self._last_flush = time.monotonic()
+        if pending is not None:
+            await self._advance(pending)
+
+    def _should_flush(self, queue: asyncio.Queue) -> bool:
+        if self._pending is None:
+            return False
+        return (
+            queue.empty()  # pas de retard à rattraper: écriture immédiate, comme sans regroupement
+            or self._pending_count >= self.cursor_flush_every
+            or time.monotonic() - self._last_flush >= self.cursor_flush_interval
+        )
+
     async def _handle_share(self, data: dict):
         try:
             share = PoolWebsocketShareElement(**data)
@@ -153,6 +196,7 @@ class WebsocketWrapper:
             log.error(f"Invalid share, skipped: {e}")
             cursor = parse_cursor(f"{data.get('epoch')}:{data.get('seq')}")
             if cursor is not None and (self._last is None or cursor > self._last):
+                self._pending, self._pending_count = None, 0
                 await self._advance(cursor, gap=True)
                 self._last = cursor
             return
@@ -170,7 +214,13 @@ class WebsocketWrapper:
         delivered = await self._deliver(share)
         if not delivered:
             log.error(f"Share {share.share_id} abandonné après {self.process_attempts} essais")
-        await self._advance(cursor, gap=not delivered)
+        self._observe_lag(share)
+        if delivered:
+            self._pending = cursor
+            self._pending_count += 1
+        else:  # une perte est comptée une par une, sans attendre
+            self._pending, self._pending_count = None, 0
+            await self._advance(cursor, gap=True)
         self._last = cursor
 
     async def handle_message(self, message: websockets.Data):
@@ -193,17 +243,23 @@ class WebsocketWrapper:
     async def _message_worker(self, queue: asyncio.Queue, receiving_done: asyncio.Event):
         """Traite les messages de la connexion, dans l'ordre, découplé de la lecture du socket (qui doit
         continuer à répondre aux pings pendant un traitement lent). Finit de vider ce qui a été reçu."""
-        while self._running:
-            try:
-                message = await asyncio.wait_for(queue.get(), timeout=0.2)
-            except asyncio.TimeoutError:
-                if receiving_done.is_set() and queue.empty():
-                    return
-                continue
-            try:
-                await self.handle_message(message)
-            except Exception:
-                log.exception("Error while handling message")
+        try:
+            while self._running:
+                try:
+                    message = await asyncio.wait_for(queue.get(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    if receiving_done.is_set() and queue.empty():
+                        return
+                    continue
+                try:
+                    await self.handle_message(message)
+                except Exception:
+                    log.exception("Error while handling message")
+                if self._should_flush(queue):
+                    await self._flush_cursor()
+        finally:
+            # Avant toute reconnexion (qui relit le curseur en base): ne rien laisser en attente.
+            await self._flush_cursor()
 
     # ---- connexion
 
